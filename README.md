@@ -8,32 +8,26 @@ Repo: https://github.com/PerfQi/SkillSecScan
 
 ## Quick start
 
+**Published / production host uses the Node server** (`npm start`), which verifies Cursor identity with `cursor/identity.js`. Prefer that path for anything beyond local development.
+
 ```bash
-# Backend
+# Recommended local / publish-shaped host
+npm install && npm run build && npm start   # :3000
+```
+
+Optional FastAPI backend (local only; bind loopback). Without `CURSOR_APP_ID` it uses a simulated owner; with `CURSOR_APP_ID` it **cryptographically verifies** Cursor identity JWTs (JWKS + aud/iss/exp) the same way as the Node host — forged headers are rejected.
+
+```bash
 cd backend
 python3 -m pip install -r requirements.txt --user
 # optional: install uv for SkillTotal / local CLIs
 # curl -LsSf https://astral.sh/uv/install.sh | sh
 
 uvicorn app.main:app --app-dir . --reload --host 127.0.0.1 --port 8000
-# or from repo root:
-# PYTHONPATH=backend python3 -m uvicorn app.main:app --app-dir backend --reload --port 8000
 
 # Frontend (dev)
-cd frontend
-npm install
-npm run dev
+cd ../frontend && npm install && npm run dev
 ```
-
-Production-style (API serves built UI):
-
-```bash
-cd frontend && npm install && npm run build
-cd ../backend && python3 -m pip install -r requirements.txt --user
-PYTHONPATH=. python3 -m uvicorn app.main:app --host 127.0.0.1 --port 8000
-```
-
-Open http://127.0.0.1:8000
 
 ## API
 
