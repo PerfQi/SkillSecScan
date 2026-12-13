@@ -2,7 +2,7 @@
 
 VirusTotal-style **Skill security audit aggregator**.
 
-Paste a skill URL (GitHub / marketplace / `SKILL.md`), paste content, or upload a file/zip. The backend fans out to multiple scanners in parallel and shows an aggregated multi-engine report. **Engines never invent fake results** — unavailable scanners are marked `degraded`, `not_installed`, or `link_out` with a clear reason.
+Paste a **GitHub** skill URL (`github.com` / `raw.githubusercontent.com`), paste content, or upload a file/zip. The backend fans out to multiple scanners in parallel and shows an aggregated multi-engine report. **Engines never invent fake results** — unavailable scanners are marked `degraded`, `not_installed`, or `link_out` with a clear reason. URL fetches are limited to GitHub hosts (no open proxy).
 
 Repo: https://github.com/PerfQi/SkillSecScan
 

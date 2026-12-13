@@ -8,15 +8,35 @@ import multer from "multer";
 import { randomUUID } from "crypto";
 import { mkdir, writeFile } from "fs/promises";
 import { existsSync } from "fs";
+import os from "os";
 import path from "path";
 import { fileURLToPath } from "url";
 import { spawn } from "child_process";
+import dns from "dns/promises";
+import { getIdentity } from "../cursor/identity.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
 const DIST = path.join(ROOT, "frontend", "dist");
-const DATA = path.join(ROOT, "backend", "data", "node-workspaces");
+// Published host filesystem is read-only under the app root; keep workspaces in /tmp.
+const DATA = path.join(os.tmpdir(), "skillsecscan-workspaces");
 const PORT = Number(process.env.PORT || 3000);
+const MAX_PASTE = 500_000;
+const MAX_UPLOAD = 5 * 1024 * 1024;
+const MAX_FETCH = 5 * 1024 * 1024;
+const RATE_WINDOW_MS = 60_000;
+const RATE_MAX = 10;
+const MAX_ACTIVE = 3;
+
+const ALLOWED_HOSTS = new Set([
+  "github.com",
+  "www.github.com",
+  "raw.githubusercontent.com",
+  "gist.githubusercontent.com",
+  "objects.githubusercontent.com",
+]);
+
+const rateBuckets = new Map();
 
 const ENGINES = [
   { id: "snyk_labs", name: "Snyk Agent Scan", category: "online", homepage: "https://labs.snyk.io/experiments/skill-scan/" },
@@ -32,7 +52,110 @@ const ENGINES = [
 ];
 
 const jobs = new Map();
-const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 20 * 1024 * 1024 } });
+const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: MAX_UPLOAD } });
+
+function safeFilename(name, fallback = "SKILL.md") {
+  const base = path.basename(String(name || fallback));
+  if (!base || base === "." || base === "..") return fallback;
+  return base.slice(0, 180);
+}
+
+function isBlockedIp(ip) {
+  if (!ip) return true;
+  if (ip === "127.0.0.1" || ip === "::1" || ip === "0.0.0.0") return true;
+  if (ip.startsWith("10.") || ip.startsWith("192.168.") || ip.startsWith("169.254.")) return true;
+  const m = ip.match(/^172\.(\d+)\./);
+  if (m && Number(m[1]) >= 16 && Number(m[1]) <= 31) return true;
+  if (ip.startsWith("fc") || ip.startsWith("fd") || ip.startsWith("fe80")) return true;
+  return false;
+}
+
+async function assertPublicHost(host) {
+  const h = String(host || "").toLowerCase().replace(/\.$/, "");
+  if (!h) throw new Error("missing host");
+  if (h === "metadata.google.internal" || h === "metadata.google.com") throw new Error("blocked host");
+  if (/^\d+\.\d+\.\d+\.\d+$/.test(h) || h.includes(":")) {
+    if (isBlockedIp(h)) throw new Error("blocked address");
+    return;
+  }
+  const records = await dns.lookup(h, { all: true });
+  if (!records.length) throw new Error("DNS failed");
+  for (const r of records) {
+    if (isBlockedIp(r.address)) throw new Error("host resolves to a private address");
+  }
+}
+
+function hostAllowed(host) {
+  const h = String(host || "").toLowerCase().replace(/\.$/, "");
+  if (ALLOWED_HOSTS.has(h)) return true;
+  if (h.endsWith(".githubusercontent.com")) return true;
+  return false;
+}
+
+function validateFetchUrl(url) {
+  let u;
+  try {
+    u = new URL(String(url || "").trim());
+  } catch {
+    throw new Error("invalid url");
+  }
+  if (u.protocol !== "https:") throw new Error("only https URLs are allowed");
+  if (u.username || u.password) throw new Error("URLs with credentials are not allowed");
+  if (!hostAllowed(u.hostname)) {
+    throw new Error("URL host not allowed — use a GitHub skill URL");
+  }
+  return u.toString();
+}
+
+async function safeFetchText(url, redirectsLeft = 3) {
+  const current = validateFetchUrl(url);
+  await assertPublicHost(new URL(current).hostname);
+  const res = await fetch(current, { redirect: "manual" });
+  if ([301, 302, 303, 307, 308].includes(res.status)) {
+    if (redirectsLeft <= 0) throw new Error("too many redirects");
+    const loc = res.headers.get("location");
+    if (!loc) throw new Error("redirect without location");
+    const next = loc.startsWith("http") ? loc : new URL(loc, current).toString();
+    return safeFetchText(next, redirectsLeft - 1);
+  }
+  if (!res.ok) throw new Error(`fetch ${res.status}`);
+  const buf = Buffer.from(await res.arrayBuffer());
+  if (buf.length > MAX_FETCH) throw new Error("response too large");
+  return buf.toString("utf8");
+}
+
+function rateCheck(ownerId) {
+  const now = Date.now();
+  let bucket = rateBuckets.get(ownerId);
+  if (!bucket) {
+    bucket = [];
+    rateBuckets.set(ownerId, bucket);
+  }
+  while (bucket.length && now - bucket[0] > RATE_WINDOW_MS) bucket.shift();
+  if (bucket.length >= RATE_MAX) {
+    const err = new Error("rate limit exceeded");
+    err.status = 429;
+    throw err;
+  }
+  const active = [...jobs.values()].filter(
+    (j) => j.owner_id === ownerId && (j.status === "queued" || j.status === "running"),
+  ).length;
+  if (active >= MAX_ACTIVE) {
+    const err = new Error("too many active scans");
+    err.status = 429;
+    throw err;
+  }
+  bucket.push(now);
+}
+
+async function requireOwner(req, res) {
+  const identity = await getIdentity(req);
+  if (!identity.verified) {
+    res.status(401).json({ detail: "authentication required", reason: identity.reason });
+    return null;
+  }
+  return identity.sub;
+}
 
 function pending(engine) {
   return {
@@ -58,12 +181,6 @@ function mapRisk(level, score) {
   return "suspicious";
 }
 
-async function fetchText(url) {
-  const res = await fetch(url, { redirect: "follow" });
-  if (!res.ok) throw new Error(`fetch ${res.status}`);
-  return res.text();
-}
-
 function githubRawFromBlob(url) {
   const m = url.match(/https?:\/\/github\.com\/([^/]+)\/([^/]+)\/blob\/([^/]+)\/(.+)/);
   if (!m) return null;
@@ -76,18 +193,20 @@ function githubRawFromBlob(url) {
 
 async function materializeUrl(url, workspace) {
   await mkdir(workspace, { recursive: true });
+  validateFetchUrl(url);
   const blob = githubRawFromBlob(url);
   let sourceUrl = url;
   let skillText;
   let ownerRepo = null;
   let skillName = null;
   if (blob) {
-    skillText = await fetchText(blob.raw);
+    skillText = await safeFetchText(blob.raw);
     sourceUrl = blob.raw;
     ownerRepo = blob.ownerRepo;
     skillName = blob.skillName;
   } else {
-    skillText = await fetchText(url);
+    // Non-blob URLs must still pass the GitHub host allowlist.
+    skillText = await safeFetchText(url);
   }
   const skillMd = path.join(workspace, "SKILL.md");
   await writeFile(skillMd, skillText, "utf8");
@@ -395,7 +514,8 @@ function publicJob(job) {
 }
 
 const app = express();
-app.use(express.json({ limit: "2mb" }));
+app.disable("x-powered-by");
+app.use(express.json({ limit: "512kb" }));
 
 app.get("/api/health", (_req, res) => {
   res.json({ ok: true, service: "SkillSecScan", host: "node", engines: ENGINES.length });
@@ -407,14 +527,19 @@ app.get("/api/engines", (_req, res) => {
 
 app.post("/api/scans/url", async (req, res) => {
   try {
+    const ownerId = await requireOwner(req, res);
+    if (!ownerId) return;
+    rateCheck(ownerId);
     const url = String(req.body?.url || "").trim();
     if (!url) return res.status(400).json({ detail: "url required" });
+    if (url.length > 2000) return res.status(400).json({ detail: "url too long" });
     const id = randomUUID().replace(/-/g, "").slice(0, 12);
     const workspace = path.join(DATA, id);
     const meta = await materializeUrl(url, workspace);
     meta.workspace = workspace;
     const job = {
       id,
+      owner_id: ownerId,
       status: "running",
       created_at: new Date().toISOString(),
       updated_at: new Date().toISOString(),
@@ -434,6 +559,7 @@ app.post("/api/scans/url", async (req, res) => {
       meta,
     };
     jobs.set(id, job);
+    res.set("Cache-Control", "private, no-store");
     res.json(publicJob(job));
     runEngines(job).catch((err) => {
       job.status = "failed";
@@ -442,19 +568,27 @@ app.post("/api/scans/url", async (req, res) => {
       console.error(err);
     });
   } catch (err) {
-    res.status(400).json({ detail: `无法获取 skill：${err}` });
+    const status = err.status || 400;
+    res.status(status).json({ detail: `无法获取 skill：${err.message || err}` });
   }
 });
 
 app.post("/api/scans/paste", async (req, res) => {
   try {
+    const ownerId = await requireOwner(req, res);
+    if (!ownerId) return;
+    rateCheck(ownerId);
     const content = String(req.body?.content || "");
-    const filename = String(req.body?.filename || "SKILL.md");
+    const filename = safeFilename(req.body?.filename || "SKILL.md");
     if (!content) return res.status(400).json({ detail: "content required" });
+    if (content.length > MAX_PASTE) return res.status(400).json({ detail: "content too large" });
     const id = randomUUID().replace(/-/g, "").slice(0, 12);
     const workspace = path.join(DATA, id);
     await mkdir(workspace, { recursive: true });
     const skillMd = path.join(workspace, filename);
+    if (!skillMd.startsWith(workspace + path.sep)) {
+      return res.status(400).json({ detail: "invalid filename" });
+    }
     await writeFile(skillMd, content, "utf8");
     const meta = {
       workspace,
@@ -467,6 +601,7 @@ app.post("/api/scans/paste", async (req, res) => {
     };
     const job = {
       id,
+      owner_id: ownerId,
       status: "running",
       created_at: new Date().toISOString(),
       updated_at: new Date().toISOString(),
@@ -479,21 +614,31 @@ app.post("/api/scans/paste", async (req, res) => {
       meta,
     };
     jobs.set(id, job);
+    res.set("Cache-Control", "private, no-store");
     res.json(publicJob(job));
     runEngines(job).catch(console.error);
   } catch (err) {
-    res.status(400).json({ detail: String(err) });
+    const status = err.status || 400;
+    res.status(status).json({ detail: String(err.message || err) });
   }
 });
 
 app.post("/api/scans/upload", upload.single("file"), async (req, res) => {
   try {
+    const ownerId = await requireOwner(req, res);
+    if (!ownerId) return;
+    rateCheck(ownerId);
     if (!req.file) return res.status(400).json({ detail: "file required" });
+    if (req.file.size > MAX_UPLOAD) return res.status(400).json({ detail: "file too large (max 5MB)" });
     const id = randomUUID().replace(/-/g, "").slice(0, 12);
     const workspace = path.join(DATA, id);
     await mkdir(workspace, { recursive: true });
-    const filename = req.file.originalname || "SKILL.md";
-    const skillMd = path.join(workspace, filename.endsWith(".md") ? filename : "SKILL.md");
+    const filename = safeFilename(req.file.originalname || "SKILL.md");
+    const destName = filename.toLowerCase().endsWith(".md") ? filename : "SKILL.md";
+    const skillMd = path.join(workspace, destName);
+    if (!skillMd.startsWith(workspace + path.sep)) {
+      return res.status(400).json({ detail: "invalid filename" });
+    }
     await writeFile(skillMd, req.file.buffer);
     const content = req.file.buffer.toString("utf8");
     const meta = {
@@ -507,6 +652,7 @@ app.post("/api/scans/upload", upload.single("file"), async (req, res) => {
     };
     const job = {
       id,
+      owner_id: ownerId,
       status: "running",
       created_at: new Date().toISOString(),
       updated_at: new Date().toISOString(),
@@ -519,31 +665,49 @@ app.post("/api/scans/upload", upload.single("file"), async (req, res) => {
       meta,
     };
     jobs.set(id, job);
+    res.set("Cache-Control", "private, no-store");
     res.json(publicJob(job));
     runEngines(job).catch(console.error);
   } catch (err) {
-    res.status(400).json({ detail: String(err) });
+    const status = err.status || 400;
+    res.status(status).json({ detail: String(err.message || err) });
   }
 });
 
-app.get("/api/scans", (_req, res) => {
+app.get("/api/scans", async (req, res) => {
+  const ownerId = await requireOwner(req, res);
+  if (!ownerId) return;
   const list = [...jobs.values()]
+    .filter((j) => j.owner_id === ownerId)
     .sort((a, b) => (a.created_at < b.created_at ? 1 : -1))
     .slice(0, 20)
     .map(publicJob);
+  res.set("Cache-Control", "private, no-store");
   res.json(list);
 });
 
-app.get("/api/scans/:id", (req, res) => {
-  const job = jobs.get(req.params.id);
-  if (!job) return res.status(404).json({ detail: "scan not found" });
+app.get("/api/scans/:id", async (req, res) => {
+  const ownerId = await requireOwner(req, res);
+  if (!ownerId) return;
+  const id = String(req.params.id || "");
+  if (!/^[a-zA-Z0-9]{1,32}$/.test(id)) return res.status(404).json({ detail: "scan not found" });
+  const job = jobs.get(id);
+  if (!job || job.owner_id !== ownerId) return res.status(404).json({ detail: "scan not found" });
+  res.set("Cache-Control", "private, no-store");
   res.json(publicJob(job));
 });
 
 if (existsSync(DIST)) {
-  app.use(express.static(DIST));
-  app.get("*", (_req, res) => {
-    res.sendFile(path.join(DIST, "index.html"));
+  app.use(
+    express.static(DIST, {
+      fallthrough: true,
+      index: false,
+      dotfiles: "deny",
+    }),
+  );
+  app.get("*", (req, res) => {
+    if (req.path.startsWith("/api/")) return res.status(404).json({ detail: "not found" });
+    res.sendFile(path.join(DIST, "index.html"), { root: undefined, dotfiles: "deny" });
   });
 } else {
   app.get("/", (_req, res) => {

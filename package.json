@@ -1,6 +1,7 @@
 {
   "name": "skillsecscan",
   "private": true,
+  "type": "module",
   "version": "0.1.0",
   "description": "Skill security audit aggregator",
   "scripts": {

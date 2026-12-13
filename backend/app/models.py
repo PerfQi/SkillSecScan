@@ -74,7 +74,7 @@ class CreateScanUrlRequest(BaseModel):
 
 class CreateScanPasteRequest(BaseModel):
     content: str = Field(min_length=1, max_length=500_000)
-    filename: str = "SKILL.md"
+    filename: str = Field(default="SKILL.md", max_length=200)
 
 
 class JobSummary(BaseModel):

@@ -7,6 +7,9 @@ from urllib.parse import urlparse
 
 import httpx
 
+from .paths import resolve_under, safe_filename
+from .safe_url import MAX_REDIRECTS, MAX_RESPONSE_BYTES, UnsafeUrlError, assert_public_host, validate_fetch_url
+
 GITHUB_BLOB_RE = re.compile(
     r"https?://github\.com/(?P<owner>[^/]+)/(?P<repo>[^/]+)/blob/(?P<ref>[^/]+)/(?P<path>.+)"
 )
@@ -22,9 +25,39 @@ def github_raw_url(owner: str, repo: str, ref: str, path: str) -> str:
     return f"https://raw.githubusercontent.com/{owner}/{repo}/{ref}/{path}"
 
 
+async def _safe_get(client: httpx.AsyncClient, url: str) -> httpx.Response:
+    """GET with host allowlist, public DNS checks, and validated redirects."""
+    current = validate_fetch_url(url)
+    for _ in range(MAX_REDIRECTS + 1):
+        assert_public_host(urlparse(current).hostname or "")
+        resp = await client.get(current, follow_redirects=False)
+        if resp.status_code in {301, 302, 303, 307, 308}:
+            loc = resp.headers.get("location")
+            if not loc:
+                raise UnsafeUrlError("redirect without location")
+            # Absolute or relative Location
+            if loc.startswith("http://") or loc.startswith("https://"):
+                current = validate_fetch_url(loc)
+            else:
+                base = urlparse(current)
+                if loc.startswith("/"):
+                    current = validate_fetch_url(f"https://{base.hostname}{loc}")
+                else:
+                    raise UnsafeUrlError("unsupported relative redirect")
+            continue
+        resp.raise_for_status()
+        # Cap body size
+        content = resp.content
+        if len(content) > MAX_RESPONSE_BYTES:
+            raise UnsafeUrlError("response too large")
+        return resp
+    raise UnsafeUrlError("too many redirects")
+
+
 async def materialize_from_url(url: str, workspace: Path) -> dict:
     workspace.mkdir(parents=True, exist_ok=True)
     url = url.strip()
+    # Normalize scheme for pattern match; still only fetch via validate_fetch_url
     skill_name = None
     owner_repo = None
     github_skill_url = None
@@ -36,18 +69,17 @@ async def materialize_from_url(url: str, workspace: Path) -> dict:
     tree = GITHUB_TREE_RE.match(url)
     repo_m = GITHUB_REPO_RE.match(url)
 
-    async with httpx.AsyncClient(timeout=60.0, follow_redirects=True) as client:
+    async with httpx.AsyncClient(timeout=60.0, follow_redirects=False) as client:
         if blob:
             owner, repo, ref, path = blob.group("owner"), blob.group("repo"), blob.group("ref"), blob.group("path")
             owner_repo = f"{owner}/{repo}"
             github_skill_url = url
             raw = github_raw_url(owner, repo, ref, path)
-            resp = await client.get(raw)
-            resp.raise_for_status()
+            resp = await _safe_get(client, raw)
             text = resp.text
-            dest = workspace / Path(path).name
+            dest = resolve_under(workspace, safe_filename(Path(path).name, "SKILL.md"))
             if not dest.name.lower().endswith(".md"):
-                dest = workspace / "SKILL.md"
+                dest = resolve_under(workspace, "SKILL.md")
             dest.write_text(text, encoding="utf-8")
             skill_md_path = dest
             skill_text = text
@@ -61,15 +93,14 @@ async def materialize_from_url(url: str, workspace: Path) -> dict:
             owner, repo, ref, path = tree.group("owner"), tree.group("repo"), tree.group("ref"), tree.group("path")
             owner_repo = f"{owner}/{repo}"
             github_skill_url = url
-            # Prefer SKILL.md under the tree path
             raw = github_raw_url(owner, repo, ref, f"{path.rstrip('/')}/SKILL.md")
-            resp = await client.get(raw)
-            if resp.status_code == 404:
+            try:
+                resp = await _safe_get(client, raw)
+            except Exception:  # noqa: BLE001
                 raw = github_raw_url(owner, repo, ref, path.rstrip("/"))
-                resp = await client.get(raw)
-            resp.raise_for_status()
+                resp = await _safe_get(client, raw)
             text = resp.text
-            dest = workspace / "SKILL.md"
+            dest = resolve_under(workspace, "SKILL.md")
             dest.write_text(text, encoding="utf-8")
             skill_md_path = dest
             skill_text = text
@@ -79,7 +110,6 @@ async def materialize_from_url(url: str, workspace: Path) -> dict:
             owner, repo = repo_m.group("owner"), repo_m.group("repo")
             owner_repo = f"{owner}/{repo}"
             github_skill_url = url
-            # Try common locations
             candidates = [
                 "SKILL.md",
                 "skills/SKILL.md",
@@ -88,41 +118,43 @@ async def materialize_from_url(url: str, workspace: Path) -> dict:
             text = None
             for c in candidates:
                 raw = github_raw_url(owner, repo, "main", c)
-                resp = await client.get(raw)
-                if resp.status_code == 200:
+                try:
+                    resp = await _safe_get(client, raw)
                     text = resp.text
                     source_url = raw
                     break
+                except Exception:  # noqa: BLE001
+                    continue
             if text is None:
                 raw = github_raw_url(owner, repo, "master", "SKILL.md")
-                resp = await client.get(raw)
-                resp.raise_for_status()
+                resp = await _safe_get(client, raw)
                 text = resp.text
                 source_url = raw
-            dest = workspace / "SKILL.md"
+            dest = resolve_under(workspace, "SKILL.md")
             dest.write_text(text, encoding="utf-8")
             skill_md_path = dest
             skill_text = text
             skill_name = repo
         else:
-            # raw URL or marketplace / arbitrary
-            resp = await client.get(url)
-            resp.raise_for_status()
+            # Only allowlisted hosts (GitHub family) — no open proxy
+            safe = validate_fetch_url(url)
+            resp = await _safe_get(client, safe)
             ctype = resp.headers.get("content-type", "")
-            if "zip" in ctype or url.endswith(".zip"):
-                zpath = workspace / "upload.zip"
+            if "zip" in ctype or safe.endswith(".zip"):
+                zpath = resolve_under(workspace, "upload.zip")
                 zpath.write_bytes(resp.content)
                 _extract_zip(zpath, workspace)
                 skill_md_path = _find_skill_md(workspace)
                 skill_text = skill_md_path.read_text(encoding="utf-8", errors="replace") if skill_md_path else None
             else:
                 text = resp.text
-                dest = workspace / "SKILL.md"
+                dest = resolve_under(workspace, "SKILL.md")
                 dest.write_text(text, encoding="utf-8")
                 skill_md_path = dest
                 skill_text = text
-            parsed = urlparse(url)
+            parsed = urlparse(safe)
             skill_name = Path(parsed.path).stem or "skill"
+            source_url = safe
 
     return {
         "skill_name": skill_name,
@@ -137,35 +169,41 @@ async def materialize_from_url(url: str, workspace: Path) -> dict:
 
 def materialize_from_paste(content: str, workspace: Path, filename: str = "SKILL.md") -> dict:
     workspace.mkdir(parents=True, exist_ok=True)
-    dest = workspace / (filename or "SKILL.md")
+    if len(content) > 500_000:
+        raise ValueError("content too large")
+    name = safe_filename(filename, "SKILL.md")
+    dest = resolve_under(workspace, name)
     dest.write_text(content, encoding="utf-8")
-    name = None
+    parsed_name = None
     m = re.search(r"^name:\s*[\"']?([^\"'\n]+)", content, re.M)
     if m:
-        name = m.group(1).strip()
+        parsed_name = m.group(1).strip()
     return {
-        "skill_name": name or dest.stem,
+        "skill_name": parsed_name or dest.stem,
         "owner_repo": None,
         "github_skill_url": None,
         "source_url": None,
         "skill_text": content,
         "skill_md": str(dest),
-        "display": filename or "SKILL.md",
+        "display": name,
     }
 
 
 def materialize_from_upload(data: bytes, filename: str, workspace: Path) -> dict:
     workspace.mkdir(parents=True, exist_ok=True)
-    name = filename or "upload.bin"
+    if len(data) > 5 * 1024 * 1024:
+        raise ValueError("file too large (max 5MB)")
+    name = safe_filename(filename, "upload.bin")
     if name.lower().endswith(".zip"):
-        zpath = workspace / "upload.zip"
+        zpath = resolve_under(workspace, "upload.zip")
         zpath.write_bytes(data)
         _extract_zip(zpath, workspace)
         skill_md = _find_skill_md(workspace)
         skill_text = skill_md.read_text(encoding="utf-8", errors="replace") if skill_md else None
         display = name
     else:
-        dest = workspace / (name if name.lower().endswith((".md", ".txt")) else "SKILL.md")
+        dest_name = name if name.lower().endswith((".md", ".txt")) else "SKILL.md"
+        dest = resolve_under(workspace, dest_name)
         dest.write_bytes(data)
         skill_md = dest
         skill_text = dest.read_text(encoding="utf-8", errors="replace")
@@ -191,12 +229,19 @@ def _extract_zip(zpath: Path, workspace: Path) -> None:
         for info in zf.infolist():
             if info.is_dir():
                 continue
-            # prevent zip slip
-            target = (workspace / info.filename).resolve()
-            if not str(target).startswith(str(workspace.resolve())):
+            # prevent zip slip — only allow basename segments under workspace
+            parts = Path(info.filename).parts
+            if any(p in ("", ".", "..") for p in parts) or Path(info.filename).is_absolute():
+                continue
+            try:
+                target = resolve_under(workspace, *parts)
+            except ValueError:
                 continue
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(zf.read(info))
+            data = zf.read(info)
+            if len(data) > MAX_RESPONSE_BYTES:
+                continue
+            target.write_bytes(data)
 
 
 def _find_skill_md(workspace: Path) -> Path | None:

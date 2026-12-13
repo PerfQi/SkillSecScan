@@ -40,7 +40,8 @@ def init_db() -> None:
                     verdict TEXT,
                     risk_score REAL,
                     engines_total INTEGER NOT NULL DEFAULT 0,
-                    engines_done INTEGER NOT NULL DEFAULT 0
+                    engines_done INTEGER NOT NULL DEFAULT 0,
+                    owner_id TEXT
                 );
                 CREATE TABLE IF NOT EXISTS engine_results (
                     job_id TEXT NOT NULL,
@@ -51,6 +52,9 @@ def init_db() -> None:
                 );
                 """
             )
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(jobs)").fetchall()}
+            if "owner_id" not in cols:
+                conn.execute("ALTER TABLE jobs ADD COLUMN owner_id TEXT")
             conn.commit()
         finally:
             conn.close()
@@ -61,6 +65,7 @@ def create_job(
     target: dict[str, Any],
     workspace: str,
     engines_total: int,
+    owner_id: str,
 ) -> None:
     now = _utcnow()
     with _lock:
@@ -69,10 +74,10 @@ def create_job(
             conn.execute(
                 """
                 INSERT INTO jobs (id, status, created_at, updated_at, target_json, workspace,
-                                  engines_total, engines_done)
-                VALUES (?, 'queued', ?, ?, ?, ?, ?, 0)
+                                  engines_total, engines_done, owner_id)
+                VALUES (?, 'queued', ?, ?, ?, ?, ?, 0, ?)
                 """,
-                (job_id, now, now, json.dumps(target), workspace, engines_total),
+                (job_id, now, now, json.dumps(target), workspace, engines_total, owner_id),
             )
             conn.commit()
         finally:
@@ -153,20 +158,27 @@ def get_job(job_id: str) -> dict[str, Any] | None:
                 "risk_score": row["risk_score"],
                 "engines_total": row["engines_total"],
                 "engines_done": row["engines_done"],
+                "owner_id": row["owner_id"] if "owner_id" in row.keys() else None,
                 "engines": [json.loads(e["result_json"]) for e in engines],
             }
         finally:
             conn.close()
 
 
-def list_jobs(limit: int = 20) -> list[dict[str, Any]]:
+def list_jobs(limit: int = 20, owner_id: str | None = None) -> list[dict[str, Any]]:
     with _lock:
         conn = connect()
         try:
-            rows = conn.execute(
-                "SELECT * FROM jobs ORDER BY created_at DESC LIMIT ?",
-                (limit,),
-            ).fetchall()
+            if owner_id:
+                rows = conn.execute(
+                    "SELECT * FROM jobs WHERE owner_id = ? ORDER BY created_at DESC LIMIT ?",
+                    (owner_id, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM jobs ORDER BY created_at DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
             return [
                 {
                     "id": r["id"],
@@ -178,8 +190,22 @@ def list_jobs(limit: int = 20) -> list[dict[str, Any]]:
                     "risk_score": r["risk_score"],
                     "engines_total": r["engines_total"],
                     "engines_done": r["engines_done"],
+                    "owner_id": r["owner_id"] if "owner_id" in r.keys() else None,
                 }
                 for r in rows
             ]
+        finally:
+            conn.close()
+
+
+def count_active_jobs(owner_id: str) -> int:
+    with _lock:
+        conn = connect()
+        try:
+            row = conn.execute(
+                "SELECT COUNT(*) AS c FROM jobs WHERE owner_id = ? AND status IN ('queued','running')",
+                (owner_id,),
+            ).fetchone()
+            return int(row["c"] if row else 0)
         finally:
             conn.close()
