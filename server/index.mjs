@@ -99,15 +99,28 @@ function run(cmd, args, opts = {}) {
     const child = spawn(cmd, args, { ...opts, stdio: ["ignore", "pipe", "pipe"] });
     let stdout = "";
     let stderr = "";
+    let settled = false;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(result);
+    };
     child.stdout.on("data", (d) => (stdout += d));
     child.stderr.on("data", (d) => (stderr += d));
     const timer = setTimeout(() => {
       child.kill("SIGKILL");
-      resolve({ code: -1, stdout, stderr: stderr + "\ntimeout" });
+      finish({ code: -1, stdout, stderr: stderr + "\ntimeout" });
     }, opts.timeout || 120000);
+    child.on("error", (err) => {
+      finish({
+        code: err.code === "ENOENT" ? 127 : -1,
+        stdout,
+        stderr: stderr + String(err.message || err),
+      });
+    });
     child.on("close", (code) => {
-      clearTimeout(timer);
-      resolve({ code, stdout, stderr });
+      finish({ code, stdout, stderr });
     });
   });
 }
